@@ -1,11 +1,11 @@
 """
-AstrBot QQ群大模型管理工具 v3.2.0
+AstrBot QQ群大模型管理工具 v3.2.2
 
 功能描述：
 - 提供注册给大模型调用的全套 QQ 群管理与互动工具，可用自然语言指挥 Bot 进行群管理操作，并支持自动入群审核、人机验证和面板精细化管理等。
 
 作者: 往昔的涟漪
-版本: 3.2.0
+版本: 3.2.2
 日期: 2026-08-10
 """
 
@@ -14,6 +14,7 @@ import json
 import os
 import random
 import re
+import threading
 import time
 from typing import Any, List
 
@@ -49,12 +50,16 @@ from astrbot.api import logger
 # 默认欢迎词为空：自定义配置为空时，验证通过仅发送既有文案「✅ 验证成功，欢迎加入！」，不附加额外欢迎词
 DEFAULT_JOIN_WELCOME = ""
 
+# 每群覆盖配置读缓存：按 (inode, mtime_ns, size) 判定文件是否变化，避免每条事件都读盘解析 JSON
+_PG_CONFIG_CACHE: dict = {"sig": None, "data": {}}
+_PG_CONFIG_LOCK = threading.Lock()
+
 
 @register(
     "astrbot_plugin_qq_group_admin",
     "往昔的涟漪",
     "提供注册给大模型调用的全套 QQ 群管理与互动工具，可用自然语言指挥 Bot 进行群管理操作，并支持自动入群审核、人机验证和面板精细化管理等。",
-    "3.2.0",
+    "3.2.2",
     "https://github.com/CyreneLian/astrbot_plugin_qq_group_admin"
 )
 
@@ -120,26 +125,59 @@ class QQGroupAdminPlugin(Star):
         return os.path.join(self._verify_data_dir, "per_group_config.json")
 
     def _load_per_group_config(self) -> dict:
-        """读取每群覆盖配置：{group_id: {key: value}}，异常时返回空"""
+        """读取每群覆盖配置：{group_id: {key: value}}，异常时返回空（带文件指纹缓存）"""
+        f = self._per_group_config_file()
         try:
-            f = self._per_group_config_file()
-            if os.path.exists(f):
-                with open(f, "r", encoding="utf-8") as fp:
-                    data = json.loads(fp.read())
-                return data if isinstance(data, dict) else {}
+            st = os.stat(f)
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            with _PG_CONFIG_LOCK:
+                _PG_CONFIG_CACHE["sig"] = None
+                _PG_CONFIG_CACHE["data"] = {}
+            return {}
+        with _PG_CONFIG_LOCK:
+            if _PG_CONFIG_CACHE["sig"] == sig:
+                return _PG_CONFIG_CACHE["data"]
+        try:
+            with open(f, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+            if not isinstance(data, dict):
+                data = {}
         except Exception as e:
             logger.warning(f"{LOG_PREFIX} 读取每群覆盖配置失败: {e}")
-        return {}
+            return {}
+        with _PG_CONFIG_LOCK:
+            _PG_CONFIG_CACHE["sig"] = sig
+            _PG_CONFIG_CACHE["data"] = data
+        return data
 
     def _save_per_group_config(self, data: dict) -> None:
-        """保存每群覆盖配置"""
+        """原子保存每群覆盖配置（临时文件 fsync 后 replace，并刷新读缓存）"""
+        f = self._per_group_config_file()
+        tmp = f + f".{os.getpid()}.{threading.get_ident()}.tmp"
         try:
-            f = self._per_group_config_file()
             os.makedirs(os.path.dirname(f), exist_ok=True)
-            with open(f, "w", encoding="utf-8") as fp:
-                fp.write(json.dumps(data, ensure_ascii=False, indent=2))
+            payload = json.dumps(data, ensure_ascii=False, indent=2)
+            with open(tmp, "w", encoding="utf-8") as fp:
+                fp.write(payload)
+                fp.flush()
+                os.fsync(fp.fileno())
+            os.replace(tmp, f)
         except Exception as e:
             logger.error(f"{LOG_PREFIX} 保存每群覆盖配置失败: {e}")
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            return
+        try:
+            st = os.stat(f)
+            with _PG_CONFIG_LOCK:
+                _PG_CONFIG_CACHE["sig"] = (st.st_ino, st.st_mtime_ns, st.st_size)
+                _PG_CONFIG_CACHE["data"] = data
+        except OSError:
+            pass
 
     def _effective_group_config(self, group_id: Any) -> dict:
         """合并全局默认 + 每群覆盖，返回该群生效配置。

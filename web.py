@@ -5,8 +5,10 @@
 """
 
 import asyncio
+import copy
 import json
 import os
+import threading
 from typing import Any, Callable, Awaitable
 
 from astrbot.api import logger
@@ -25,6 +27,13 @@ except ImportError:
 PLUGIN_NAME = "astrbot_plugin_qq_group_admin"
 PLUGIN_DATA_DIR = "astrbot_plugin_qq_group_admin"
 BLACKLIST_FILENAME = "join_verify_blacklist.json"
+
+# 串行化「读文件 → 修改 → 写回」的读改写流程，避免并发保存互相覆盖
+_PER_GROUP_CONFIG_LOCK = threading.Lock()
+
+# 每群覆盖配置读缓存：按 (inode, mtime_ns, size) 判定文件是否变化，避免每次请求都读盘解析
+_PER_GROUP_CACHE: dict[str, Any] = {"sig": None, "data": {}}
+_PER_GROUP_CACHE_LOCK = threading.Lock()
 
 # 面板可覆盖的每群配置键（与 main.py _effective_group_config 一致）
 PER_GROUP_KEYS = (
@@ -55,6 +64,21 @@ _NON_PERM_KEYS = {
     "enable_group_decrease_notice", "member_allowed_tools",
 }
 PER_GROUP_PERM_KEYS = set(PER_GROUP_KEYS) - _NON_PERM_KEYS
+
+
+def value_is_empty_or_default(controller: Any, key: str, value: Any, default_val: Any) -> bool:
+    """判断覆盖值是否为空或与插件默认一致（一致则视为跟随默认，不写入覆盖）"""
+    if value is None or value == "":
+        return True
+    if isinstance(value, list) and not value:
+        return True
+    if default_val is not None:
+        try:
+            if controller._value_same(value, default_val):
+                return True
+        except Exception:
+            pass
+    return False
 
 
 class JoinVerifyWebController:
@@ -102,24 +126,60 @@ class JoinVerifyWebController:
         )
 
     def _load_per_group_config(self) -> dict:
+        """读取每群覆盖配置（带 mtime/inode 缓存，返回深拷贝，调用方可安全修改）"""
+        f = self._per_group_config_file()
         try:
-            f = self._per_group_config_file()
-            if os.path.exists(f):
-                with open(f, "r", encoding="utf-8") as fh:
-                    data = json.loads(fh.read())
-                return data if isinstance(data, dict) else {}
+            st = os.stat(f)
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            with _PER_GROUP_CACHE_LOCK:
+                _PER_GROUP_CACHE["sig"] = None
+                _PER_GROUP_CACHE["data"] = {}
+            return {}
+        with _PER_GROUP_CACHE_LOCK:
+            if _PER_GROUP_CACHE["sig"] == sig:
+                return copy.deepcopy(_PER_GROUP_CACHE["data"])
+        try:
+            with open(f, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                data = {}
         except Exception as e:
             logger.warning(f"[{PLUGIN_NAME}] 读取每群覆盖配置失败: {e}")
-        return {}
+            return {}
+        with _PER_GROUP_CACHE_LOCK:
+            _PER_GROUP_CACHE["sig"] = sig
+            _PER_GROUP_CACHE["data"] = data
+        return copy.deepcopy(data)
 
-    def _save_per_group_config(self, data: dict) -> None:
+    def _save_per_group_config(self, data: dict) -> bool:
+        """原子写入每群覆盖配置：先写同目录临时文件并 fsync，再 replace 覆盖正式文件。"""
+        f = self._per_group_config_file()
+        tmp = f + f".{os.getpid()}.{threading.get_ident()}.tmp"
         try:
-            f = self._per_group_config_file()
             os.makedirs(os.path.dirname(f), exist_ok=True)
-            with open(f, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(data, ensure_ascii=False, indent=2))
+            payload = json.dumps(data, ensure_ascii=False, indent=2)
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, f)
         except Exception as e:
             logger.error(f"[{PLUGIN_NAME}] 保存每群覆盖配置失败: {e}")
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            return False
+        try:
+            st = os.stat(f)
+            with _PER_GROUP_CACHE_LOCK:
+                _PER_GROUP_CACHE["sig"] = (st.st_ino, st.st_mtime_ns, st.st_size)
+                _PER_GROUP_CACHE["data"] = copy.deepcopy(data)
+        except OSError:
+            pass
+        return True
 
     def _effective_group_config(self, group_id: Any) -> dict:
         """合并全局默认 + 每群覆盖（插件配置面板 = 默认值层）"""
@@ -517,12 +577,14 @@ class JoinVerifyWebController:
                             except Exception:
                                 role = ""
                         eff = self._effective_group_config(gid)
+                        ov_keys = sorted((per_group.get(gid) or {}).keys())
                         groups.append({
                             "group_id": gid,
                             "group_name": g.get("group_name", "") or "",
                             "bot_role": role,
                             "config": eff,
-                            "overridden": gid in per_group,
+                            "overridden": bool(ov_keys),
+                            "overridden_keys": ov_keys,
                             # 群聊黑名单标记：面板据此显示 🚫 徽章并禁用配置项
                             "blacklisted": is_blacklisted_group(self.config, gid),
                         })
@@ -551,45 +613,138 @@ class JoinVerifyWebController:
                     "code": "NO_PERMISSION",
                     "message": "Bot 在该群无管理员/群主权限，无法修改该配置项",
                 })
-        data = self._load_per_group_config()
-        record = data.setdefault(group_id, {})
         value = payload.get("value")
         default_val = self.config.get(key) if hasattr(self.config, "get") else None
-        # 空值或与插件默认一致 → 取消该键覆盖（跟随全局默认，不残留「已覆盖」）
-        if value is None or value == "" or (default_val is not None and self._value_same(value, default_val)):
-            record.pop(key, None)
-        else:
-            record[key] = value
-        if not record:
-            data.pop(group_id, None)
-        self._save_per_group_config(data)
-        still_overridden = group_id in data and bool(data.get(group_id))
-        return self._jsonify({"ok": True, "message": "已保存", "overridden": still_overridden})
+        with _PER_GROUP_CONFIG_LOCK:
+            data = self._load_per_group_config()
+            record = data.setdefault(group_id, {})
+            # 空值或与插件默认一致 → 取消该键覆盖（跟随全局默认，不残留「已覆盖」）
+            if value_is_empty_or_default(self, key, value, default_val):
+                record.pop(key, None)
+            else:
+                record[key] = value
+            if not record:
+                data.pop(group_id, None)
+            if not self._save_per_group_config(data):
+                return self._jsonify({"ok": False, "message": "保存失败，请稍后重试"})
+            still_keys = sorted((data.get(group_id) or {}).keys())
+        return self._jsonify({
+            "ok": True,
+            "message": "已保存",
+            "overridden": bool(still_keys),
+            "overridden_keys": still_keys,
+        })
 
     async def page_group_config_reset(self):
-        """重置某群覆盖（删除全部或指定键）：{group_id, key?}"""
+        """重置某群覆盖（删除全部或指定键）：{group_id, key?}；批量重置传 {group_ids: [...]}"""
         payload = await quart_request_obj.get_json(force=True, silent=True) or {}
         group_id = str(payload.get("group_id", "")).strip()
         key = str(payload.get("key", "")).strip()
+        raw_ids = payload.get("group_ids")
+        if isinstance(raw_ids, list) and raw_ids:
+            ids: list[str] = []
+            for x in raw_ids:
+                xid = str(x).strip()
+                if xid and xid not in ids:
+                    ids.append(xid)
+            if len(ids) > 500:
+                return self._jsonify({"ok": False, "message": "一次最多重置 500 个群聊"})
+            with _PER_GROUP_CONFIG_LOCK:
+                data = self._load_per_group_config()
+                removed = 0
+                for xid in ids:
+                    if xid in data:
+                        data.pop(xid, None)
+                        removed += 1
+                if removed and not self._save_per_group_config(data):
+                    return self._jsonify({"ok": False, "message": "保存失败，请稍后重试"})
+            return self._jsonify({
+                "ok": True,
+                "message": f"已重置 {len(ids)} 个所选群聊为插件默认值",
+                "reset": len(ids),
+                "removed": removed,
+            })
         if not group_id:
             return self._jsonify({"ok": False, "message": "缺少 group_id 参数"})
-        data = self._load_per_group_config()
-        if group_id not in data:
-            return self._jsonify({"ok": True, "message": "该群无覆盖配置"})
-        if key:
-            data[group_id].pop(key, None)
-            if not data[group_id]:
-                data.pop(group_id, None)
-        else:
-            data.pop(group_id, None)
-        self._save_per_group_config(data)
-        # 返回重置后的生效配置（= 全局默认值），供前端局部更新卡片
+        with _PER_GROUP_CONFIG_LOCK:
+            data = self._load_per_group_config()
+            changed = False
+            if group_id in data:
+                record = data.get(group_id) or {}
+                if key:
+                    if key in record:
+                        record.pop(key, None)
+                        changed = True
+                    if not record:
+                        data.pop(group_id, None)
+                else:
+                    data.pop(group_id, None)
+                    changed = True
+            if changed and not self._save_per_group_config(data):
+                return self._jsonify({"ok": False, "message": "保存失败，请稍后重试"})
+            remaining_keys = sorted((data.get(group_id) or {}).keys())
+        # 返回重置后的生效配置（= 全局默认值）与剩余覆盖键，供前端局部更新卡片
         return self._jsonify({
             "ok": True,
-            "message": "已重置为插件默认值",
-            "overridden": False,
+            "message": "已重置为插件默认值" if changed else "该群无覆盖配置",
+            "overridden": bool(remaining_keys),
+            "overridden_keys": remaining_keys,
             "config": self._effective_group_config(group_id),
         })
+
+    async def page_group_config_copy(self):
+        """将源群的每群覆盖配置复制到目标群：{source_group_id, target_group_ids: []}"""
+        payload = await quart_request_obj.get_json(force=True, silent=True) or {}
+        source_id = str(payload.get("source_group_id", "")).strip()
+        raw_targets = payload.get("target_group_ids")
+        if not source_id:
+            return self._jsonify({"ok": False, "message": "缺少 source_group_id 参数"})
+        if not isinstance(raw_targets, list):
+            return self._jsonify({"ok": False, "message": "缺少 target_group_ids 参数"})
+        targets: list[str] = []
+        for t in raw_targets:
+            tid = str(t).strip()
+            if tid and tid != source_id and tid not in targets:
+                targets.append(tid)
+        if not targets:
+            return self._jsonify({"ok": False, "message": "没有可复制的目标群聊"})
+        if len(targets) > 500:
+            return self._jsonify({"ok": False, "message": "一次最多复制到 500 个群聊"})
+        source_overrides = self._load_per_group_config().get(source_id, {}) or {}
+        # 目标群无管理权限时需跳过「需要群管理权限」的键：先在锁外解析角色，避免持锁等待网络
+        role_cache: dict[str, str] = {}
+        if any(k in PER_GROUP_PERM_KEYS for k in source_overrides):
+            for tid in targets:
+                role_cache[tid] = await self._resolve_bot_role(tid)
+        skipped_perm = 0
+        with _PER_GROUP_CONFIG_LOCK:
+            data = self._load_per_group_config()
+            source_overrides = data.get(source_id, {}) or {}
+            copied = 0
+            for tid in targets:
+                record: dict[str, Any] = {}
+                for key, val in source_overrides.items():
+                    if key not in PER_GROUP_KEYS:
+                        continue
+                    default_val = self.config.get(key) if hasattr(self.config, "get") else None
+                    # 与插件默认一致 / 空值 → 视为跟随默认，不写入覆盖
+                    if value_is_empty_or_default(self, key, val, default_val):
+                        continue
+                    if key in PER_GROUP_PERM_KEYS and role_cache.get(tid) not in ("owner", "admin", "administrator"):
+                        skipped_perm += 1
+                        continue
+                    record[key] = copy.deepcopy(val)
+                if record:
+                    data[tid] = record
+                else:
+                    data.pop(tid, None)
+                copied += 1
+            if not self._save_per_group_config(data):
+                return self._jsonify({"ok": False, "message": "保存失败，请稍后重试"})
+        msg = f"已复制到 {copied} 个群聊"
+        if skipped_perm:
+            msg += f"（其中 {skipped_perm} 项因目标群 Bot 无管理权限被跳过）"
+        return self._jsonify({"ok": True, "message": msg, "copied": copied, "skipped": skipped_perm})
 
     def register_routes(self) -> None:
         routes = [
@@ -606,6 +761,7 @@ class JoinVerifyWebController:
             ("/groups", self.page_groups, ["GET"], "入群工具管理·群列表"),
             ("/group-config", self.page_group_config_set, ["POST"], "入群工具管理·保存每群覆盖配置"),
             ("/group-config-reset", self.page_group_config_reset, ["POST"], "入群工具管理·重置每群覆盖配置"),
+            ("/group-config-copy", self.page_group_config_copy, ["POST"], "入群工具管理·复制每群覆盖配置到其他群"),
         ]
         for path, handler, methods, desc in routes:
             self.context.register_web_api(

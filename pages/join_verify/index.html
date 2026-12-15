@@ -18,6 +18,57 @@
       </nav>
     </header>
 
+    <div class="content-layout" id="contentLayout">
+      <!-- ===== 左侧群列表（快速选择 + 筛选） ===== -->
+      <aside class="group-sidebar" id="groupSidebar">
+        <button type="button" class="sidebar-expand" id="btn-sidebar-expand" onclick="toggleSidebar()" title="展开群列表">»<span>群列表</span></button>
+        <div class="sidebar-head">
+          <div class="sidebar-head-row">
+            <div class="sidebar-title">群列表</div>
+            <div class="sidebar-head-actions">
+              <button class="sidebar-refresh" id="btn-refresh-groups" onclick="refreshDefaults()" title="刷新默认值与群列表">刷新</button>
+              <button class="sidebar-collapse" id="btn-sidebar-collapse" onclick="toggleSidebar()" title="收起群列表">«</button>
+            </div>
+          </div>
+          <input type="text" id="filter-keyword" class="sidebar-search" placeholder="搜索群号或群名" oninput="applyFilters()" />
+          <div class="sidebar-filters">
+            <div class="sf-row">
+              <span class="sf-label">身份</span>
+              <div class="filter-chips" id="filter-role">
+                <button class="chip active" data-role="all" onclick="setFilter('role','all',this)">全部</button>
+                <button class="chip" data-role="owner" onclick="setFilter('role','owner',this)">群主</button>
+                <button class="chip" data-role="admin" onclick="setFilter('role','admin',this)">管理员</button>
+                <button class="chip" data-role="member" onclick="setFilter('role','member',this)">普通成员</button>
+              </div>
+            </div>
+            <div class="sf-row">
+              <span class="sf-label">状态</span>
+              <div class="filter-chips" id="filter-state">
+                <button class="chip active" data-state="all" onclick="setFilter('state','all',this)">全部</button>
+                <button class="chip" data-state="normal" onclick="setFilter('state','normal',this)">正常</button>
+                <button class="chip" data-state="black" onclick="setFilter('state','black',this)">黑名单</button>
+              </div>
+            </div>
+            <div class="sf-row">
+              <span class="sf-label">配置</span>
+              <div class="filter-chips" id="filter-conf">
+                <button class="chip active" data-conf="all" onclick="setFilter('conf','all',this)">全部</button>
+                <button class="chip" data-conf="over" onclick="setFilter('conf','over',this)">已覆盖</button>
+                <button class="chip" data-conf="follow" onclick="setFilter('conf','follow',this)">跟随默认</button>
+              </div>
+            </div>
+            <div class="sf-foot">
+              <span class="filter-count" id="filter-count"></span>
+              <button class="sf-reset" onclick="resetFilters()">重置筛选</button>
+            </div>
+          </div>
+        </div>
+        <div class="sidebar-list" id="sidebar-group-list">
+          <div class="sidebar-empty">加载中...</div>
+        </div>
+      </aside>
+
+      <main class="content-main">
     <!-- ===== 黑名单管理视图 ===== -->
     <div class="view view-blacklist" style="display:none;">
       <section class="overview">
@@ -47,6 +98,7 @@
         <div class="panel-header">
           <h2>用户记录</h2>
           <div class="panel-actions">
+            <input type="text" id="blacklist-filter" class="input-add" placeholder="筛选 QQ 号" oninput="applyUserFilter()" />
             <input type="text" id="input-add-user" class="input-add" placeholder="输入QQ号拉黑" />
             <button class="btn btn-danger" id="btn-add" onclick="handleAddBlacklist()">拉黑</button>
             <button class="btn btn-danger" id="btn-clear" onclick="handleClear()">清空全部失败记录</button>
@@ -74,49 +126,27 @@
 
     <!-- ===== 入群工具管理视图 ===== -->
     <div class="view view-tools">
-      <div class="tools-toolbar">
-        <button class="btn" id="btn-refresh-groups" onclick="loadGroups()">刷新群列表</button>
+      <div class="tools-toolbar-row">
+        <div class="defs-hint">默认值修改请前往 AstrBot 插件配置面板「自动同意入群工具 / 入群人机验证工具」分组</div>
+        <div class="tools-actions">
+          <button type="button" class="btn btn-sm" onclick="refreshDefaults()" title="重新读取插件默认值与群列表">刷新默认值</button>
+          <button type="button" class="btn btn-sm" id="btn-toggle-all-cards" onclick="toggleAllCards()">全部收起</button>
+        </div>
       </div>
-
-      <!-- ===== 群聊筛选栏 ===== -->
-      <div class="filter-bar">
-        <div class="filter-row">
-          <span class="filter-label">Bot 身份</span>
-          <div class="filter-chips" id="filter-role">
-            <button class="chip active" data-role="all" onclick="setFilter('role','all',this)">全部</button>
-            <button class="chip" data-role="owner" onclick="setFilter('role','owner',this)">群主</button>
-            <button class="chip" data-role="admin" onclick="setFilter('role','admin',this)">群管理员</button>
-            <button class="chip" data-role="member" onclick="setFilter('role','member',this)">普通成员</button>
-          </div>
-        </div>
-        <div class="filter-row">
-          <span class="filter-label">群聊状态</span>
-          <div class="filter-chips" id="filter-state">
-            <button class="chip active" data-state="all" onclick="setFilter('state','all',this)">全部</button>
-            <button class="chip" data-state="normal" onclick="setFilter('state','normal',this)">正常</button>
-            <button class="chip" data-state="black" onclick="setFilter('state','black',this)">黑名单</button>
-          </div>
-        </div>
-        <div class="filter-row">
-          <span class="filter-label">配置状态</span>
-          <div class="filter-chips" id="filter-conf">
-            <button class="chip active" data-conf="all" onclick="setFilter('conf','all',this)">全部</button>
-            <button class="chip" data-conf="over" onclick="setFilter('conf','over',this)">已覆盖</button>
-            <button class="chip" data-conf="follow" onclick="setFilter('conf','follow',this)">跟随默认</button>
-          </div>
-        </div>
-        <div class="filter-row">
-          <span class="filter-label">搜索</span>
-          <input type="text" id="filter-keyword" class="filter-input" placeholder="输入群号或群名关键词" oninput="applyFilters()" />
-          <span class="filter-count" id="filter-count"></span>
-        </div>
-        <button class="btn btn-sm filter-reset" onclick="resetFilters()">重置筛选</button>
-      </div>
-
-      <div class="defs-hint">默认值修改请前往 AstrBot 插件配置面板「自动同意入群工具 / 入群人机验证工具」分组</div>
       <div class="defs-wrap" id="defaultsPanel"></div>
       <div id="masterTip" class="master-tip" style="display:none"></div>
+      <div class="batch-bar" id="batchBar" style="display:none;">
+        <span class="batch-info" id="batchInfo"></span>
+        <div class="batch-actions">
+          <button type="button" class="btn btn-sm" id="btn-batch-copy" onclick="batchCopyFromFirst()">将首个所选群配置复制到其余所选</button>
+          <button type="button" class="btn btn-sm btn-warn" id="btn-batch-reset" onclick="batchResetSelected()">重置所选群为默认</button>
+          <button type="button" class="btn btn-sm" onclick="clearSelection()">取消选择</button>
+        </div>
+      </div>
+      <div class="empty filter-empty" id="filter-empty" style="display:none">没有符合筛选条件的群聊，试试调整或重置筛选</div>
       <div id="groups-list" class="groups-list">加载中...</div>
+    </div>
+      </main>
     </div>
 
     <div class="toast" id="toast"></div>
